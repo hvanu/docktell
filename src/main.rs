@@ -1,10 +1,16 @@
+//! Runs a Linux command in Docker and persists bounded observations as a JSON report.
+
+mod activity;
 mod docker;
+mod network;
+mod parser;
+mod parser_grammar;
 mod report;
-mod trace;
+mod trace_text;
 
 use std::{
     fs::{File, OpenOptions},
-    io::{IsTerminal, Read, Write},
+    io::{BufWriter, IsTerminal, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -40,7 +46,7 @@ struct RunArgs {
     #[arg(long)]
     network: bool,
 
-    /// Copy a regular local file to /sample/<filename> (maximum 16 MiB)
+    /// Copy a regular local file to `/sample/<filename>` (maximum 16 MiB)
     #[arg(long)]
     file: Option<PathBuf>,
 
@@ -70,14 +76,24 @@ async fn main() -> ExitCode {
     match application().await {
         Ok(status) => ExitCode::from(status),
         Err(error) => {
-            eprintln!("Error: {:?}", format!("{error:#}"));
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "Error: {:?}",
+                format!("{error:#}")
+            );
             ExitCode::from(125)
         }
     }
 }
 
 async fn application() -> Result<u8> {
-    let Command::Run(args) = Cli::parse().command;
+    let Command::Run(mut args) = Cli::parse().command;
+    writeln!(
+        std::io::stderr().lock(),
+        "Running docktell with command '{}'",
+        args.command.join(" ").escape_debug()
+    )
+    .context("write command header")?;
     let sample = args.file.as_deref().map(sample_archive).transpose()?;
     let stdin = if std::io::stdin().is_terminal() {
         Vec::new()
@@ -85,20 +101,21 @@ async fn application() -> Result<u8> {
         read_limited(std::io::stdin().lock(), INPUT_LIMIT)
             .context("read piped stdin (maximum 1 MiB; must reach EOF before execution)")?
     };
-    let report_path = args.report.clone().unwrap_or_else(|| {
+    let report_path = args.report.take().unwrap_or_else(|| {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         PathBuf::from(format!("docktell-report-{stamp}.json"))
     });
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&report_path)
         .with_context(|| format!("create new report file {}", report_path.display()))?;
-    eprintln!("Experimental observer: use a dedicated disposable VM for untrusted samples.");
+    let mut file = BufWriter::new(file);
+    eprintln!("Warning: use a dedicated disposable VM for untrusted samples.");
     if args.network {
         eprintln!(
             "Warning: bridge networking permits access to external services and potentially the host/LAN."
@@ -106,11 +123,16 @@ async fn application() -> Result<u8> {
     }
     match docker::run(&args, stdin, sample).await {
         Ok(report) => {
-            serde_json::to_writer_pretty(&mut file, &report)?;
-            writeln!(file)?;
-            file.sync_all()?;
-            report.print();
-            println!("\nFull JSON report: {:?}", report_path);
+            serde_json::to_writer_pretty(&mut file, &report)
+                .context("serialize analysis report")?;
+            writeln!(file).context("finish analysis report")?;
+            persist_report(&mut file)?;
+            let mut stdout = std::io::stdout().lock();
+            report
+                .write_summary(&mut stdout)
+                .context("write terminal summary")?;
+            writeln!(stdout, "\nFull JSON report: {report_path:?}").context("write report path")?;
+            stdout.flush().context("flush terminal summary")?;
             Ok(report.status())
         }
         Err(error) => {
@@ -118,10 +140,15 @@ async fn application() -> Result<u8> {
                 &mut file,
                 &serde_json::json!({"error": format!("{error:#}")}),
             )?;
-            file.sync_all()?;
+            persist_report(&mut file)?;
             Err(error)
         }
     }
+}
+
+fn persist_report(file: &mut BufWriter<File>) -> Result<()> {
+    file.flush().context("flush analysis report")?;
+    file.get_ref().sync_all().context("persist analysis report")
 }
 
 fn read_limited(reader: impl Read, limit: usize) -> Result<Vec<u8>> {
@@ -192,6 +219,37 @@ mod tests {
         let file = dir.path().join("sample");
         std::os::unix::fs::symlink("/dev/null", &file).unwrap();
         assert!(sample_archive(&file).is_err());
+    }
+
+    #[test]
+    fn persists_buffered_json_before_the_writer_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.json");
+        let mut file = BufWriter::new(File::create(&path).unwrap());
+        let report = serde_json::json!({"error": "analysis failed"});
+        serde_json::to_writer_pretty(&mut file, &report).unwrap();
+        assert!(!file.buffer().is_empty());
+
+        persist_report(&mut file).unwrap();
+
+        assert!(file.buffer().is_empty());
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved, report);
+    }
+
+    #[test]
+    fn reports_buffer_flush_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.json");
+        std::fs::write(&path, b"").unwrap();
+        let mut file = BufWriter::new(File::open(&path).unwrap());
+        file.write_all(b"{}").unwrap();
+
+        let error = persist_report(&mut file).unwrap_err();
+
+        assert_eq!(error.to_string(), "flush analysis report");
+        assert!(error.downcast_ref::<std::io::Error>().is_some());
     }
 
     #[test]

@@ -1,4 +1,11 @@
-use std::{collections::HashMap, io::Read, path::Path, time::Duration};
+//! Docker execution, bounded evidence collection, and explicit container cleanup.
+
+use std::{
+    collections::HashMap,
+    io::{Read, Write},
+    path::Path,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use bollard::{
@@ -16,23 +23,27 @@ use bollard::{
 };
 use futures_util::StreamExt;
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncWrite, AsyncWriteExt},
     time::{Instant, timeout},
 };
 
 use crate::{
-    RunArgs,
+    RunArgs, parser,
     report::{FileChange, Outcome, Report},
-    trace,
 };
 
-pub const TRACE_LIMIT: usize = 8 * 1024 * 1024;
+const TRACE_LIMIT: usize = 8 * 1024 * 1024;
 const OUTPUT_LIMIT: usize = 1024 * 1024;
 const API_TIMEOUT: Duration = Duration::from_secs(15);
 const TRACE_PATH: &str = "/trace/events.log";
 const LABEL: &str = "io.docktell.managed";
 
-pub async fn run(args: &RunArgs, stdin: Vec<u8>, sample: Option<Vec<u8>>) -> Result<Report> {
+/// Runs a guest command, collects evidence, and attempts cleanup before returning.
+///
+/// # Errors
+/// Returns setup errors before a container is created. Later failures are recorded
+/// in the report, including failed cleanup and the container ID needed for recovery.
+pub(crate) async fn run(args: &RunArgs, stdin: Vec<u8>, sample: Option<Vec<u8>>) -> Result<Report> {
     // Register before creating anything, so an interrupt during setup is not lost.
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -75,7 +86,8 @@ pub async fn run(args: &RunArgs, stdin: Vec<u8>, sample: Option<Vec<u8>>) -> Res
         .await
         .context("create analysis container")?;
     let id = &created.id;
-    eprintln!("Analysis container: {id}");
+    // A closed diagnostic stream must not bypass container cleanup.
+    let _ = writeln!(std::io::stderr().lock(), "Analysis container: {id}");
     let mut report = Report {
         schema_version: 1,
         container_id: id.clone(),
@@ -92,7 +104,7 @@ pub async fn run(args: &RunArgs, stdin: Vec<u8>, sample: Option<Vec<u8>>) -> Res
         stderr: String::new(),
         output_truncated: false,
         raw_trace: String::new(),
-        trace: trace::Trace::default(),
+        trace: parser::Trace::default(),
         filesystem_changes: Vec::new(),
         warnings: created.warnings,
     };
@@ -158,7 +170,6 @@ pub async fn run(args: &RunArgs, stdin: Vec<u8>, sample: Option<Vec<u8>>) -> Res
             "Container cleanup failed: {result:?}. Remove container {id} manually."
         )),
     }
-    report.warnings.push("In-container tracing is tamperable and detectable; this is not a hardened malware sandbox.".into());
     Ok(report)
 }
 
@@ -206,19 +217,19 @@ fn connect(endpoint: Option<&str>) -> Result<Docker> {
 fn container_config(args: &RunArgs, image_id: &str) -> ContainerCreateBody {
     let entrypoint = [
         "/usr/bin/strace",
-        "-Tt",
+        "-Ttt",
         "-f",
         "-qq",
         "-yy",
         "-s",
-        "128",
+        "512",
         "-e",
-        "trace=%file,%process,%network,write,writev,pwrite64",
+        "trace=all",
         "-o",
         TRACE_PATH,
         "--",
     ];
-    ContainerCreateBody {
+    return bollard::models::ContainerCreateBody {
         image: Some(image_id.into()),
         user: Some("65532:65532".into()),
         working_dir: Some("/work".into()),
@@ -261,7 +272,7 @@ fn container_config(args: &RunArgs, image_id: &str) -> ContainerCreateBody {
             ..Default::default()
         }),
         ..Default::default()
-    }
+    };
 }
 
 fn ulimit(name: &str, limit: i64) -> ResourcesUlimits {
@@ -312,26 +323,12 @@ async fn execute(
         .await
         .context("start container (default seccomp must permit tracing a child process)")?;
     let mut output = attached.output;
-    let mut input = attached.input;
-    let writer = async {
-        match input.write_all(&stdin).await {
-            Ok(()) => {
-                let _ = input.shutdown().await;
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
-                ) => {}
-            Err(error) => return Err(anyhow::Error::new(error).context("forward stdin")),
-        }
-        Ok(())
-    };
+    let writer = forward_stdin(attached.input, &stdin);
     let reader = async {
         while let Some(message) = output.next().await {
             match message.context("read container output")? {
-                LogOutput::StdOut { message } => captured.append(false, &message),
-                LogOutput::StdErr { message } => captured.append(true, &message),
+                LogOutput::StdOut { message } => captured.append(OutputStream::Stdout, &message),
+                LogOutput::StdErr { message } => captured.append(OutputStream::Stderr, &message),
                 _ => {}
             }
         }
@@ -350,6 +347,24 @@ async fn execute(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+async fn forward_stdin(mut input: impl AsyncWrite + Unpin, stdin: &[u8]) -> Result<()> {
+    let result = async {
+        input.write_all(stdin).await?;
+        input.shutdown().await
+    }
+    .await;
+    match result {
+        Ok(()) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) => {}
+        Err(error) => return Err(anyhow::Error::new(error).context("forward stdin")),
+    }
+    Ok(())
 }
 
 async fn quiesce(docker: &Docker, id: &str) -> Result<bollard::models::ContainerState> {
@@ -414,7 +429,7 @@ async fn collect(docker: &Docker, id: &str, report: &mut Report) {
                 );
             }
             report.raw_trace = String::from_utf8_lossy(&bytes).into_owned();
-            report.trace = trace::parse(&report.raw_trace);
+            report.trace = parser::parse(&report.raw_trace);
             if report.trace.actions.is_empty() {
                 if report.outcome == Outcome::Exited {
                     report.outcome = Outcome::Failed;
@@ -506,17 +521,29 @@ fn trace_from_archive(bytes: &[u8]) -> Result<Vec<u8>> {
             entry.header().entry_type().is_file(),
             "trace is not a regular file"
         );
-        ensure!(entry.size() <= TRACE_LIMIT as u64, "trace exceeds limit");
+        let expected_size = usize::try_from(entry.size()).context("trace size is too large")?;
+        ensure!(expected_size <= TRACE_LIMIT, "trace exceeds limit");
         let mut output = Vec::new();
         entry
             .take(TRACE_LIMIT as u64 + 1)
             .read_to_end(&mut output)?;
+        ensure!(
+            output.len() == expected_size,
+            "incomplete trace: expected {expected_size} bytes, received {}",
+            output.len()
+        );
         return Ok(output);
     }
     bail!("trace archive is empty")
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug, Default)]
 struct Captured {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
@@ -524,13 +551,12 @@ struct Captured {
 }
 
 impl Captured {
-    fn append(&mut self, stderr: bool, bytes: &[u8]) {
+    fn append(&mut self, stream: OutputStream, bytes: &[u8]) {
         let available = OUTPUT_LIMIT.saturating_sub(self.stdout.len() + self.stderr.len());
         self.truncated |= bytes.len() > available;
-        let output = if stderr {
-            &mut self.stderr
-        } else {
-            &mut self.stdout
+        let output = match stream {
+            OutputStream::Stdout => &mut self.stdout,
+            OutputStream::Stderr => &mut self.stderr,
         };
         output.extend_from_slice(&bytes[..bytes.len().min(available)]);
     }
@@ -540,6 +566,100 @@ impl Captured {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[derive(Debug)]
+    struct FailingInput {
+        write_error: Option<std::io::ErrorKind>,
+        shutdown_error: Option<std::io::ErrorKind>,
+    }
+
+    impl AsyncWrite for FailingInput {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(match self.write_error {
+                Some(kind) => Err(kind.into()),
+                None => Ok(bytes.len()),
+            })
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(match self.shutdown_error {
+                Some(kind) => Err(kind.into()),
+                None => Ok(()),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn forwards_stdin_and_closes_the_stream() {
+        use tokio::io::AsyncReadExt;
+
+        let (input, mut output) = tokio::io::duplex(16);
+        forward_stdin(input, b"script\0\xff").await.unwrap();
+        let mut bytes = Vec::new();
+        output.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"script\0\xff");
+    }
+
+    #[tokio::test]
+    async fn stdin_errors_are_reported_unless_the_guest_closed_the_stream() {
+        use std::io::ErrorKind;
+
+        for kind in [
+            ErrorKind::BrokenPipe,
+            ErrorKind::ConnectionReset,
+            ErrorKind::PermissionDenied,
+        ] {
+            for input in [
+                FailingInput {
+                    write_error: Some(kind),
+                    shutdown_error: None,
+                },
+                FailingInput {
+                    write_error: None,
+                    shutdown_error: Some(kind),
+                },
+            ] {
+                let expected_error = kind == ErrorKind::PermissionDenied;
+                let label = format!("{input:?}");
+                let result = forward_stdin(input, b"script").await;
+                assert_eq!(result.is_err(), expected_error, "{label}: {result:?}");
+                if let Err(error) = result {
+                    assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), kind);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_incomplete_trace_contents() {
+        let mut archive = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(3);
+        header.set_mode(0o600);
+        archive
+            .append_data(&mut header, "events.log", &b"abc"[..])
+            .unwrap();
+        let mut bytes = archive.into_inner().unwrap();
+        bytes.truncate(513);
+        assert!(
+            trace_from_archive(&bytes).is_err(),
+            "incomplete evidence must not be accepted"
+        );
+    }
 
     #[test]
     fn security_defaults_and_network_toggle() {
@@ -558,7 +678,14 @@ mod tests {
                     .as_ref()
                     .unwrap()
                     .iter()
-                    .any(|arg| arg == "-Tt")
+                    .any(|arg| arg == "-Ttt")
+            );
+            let entrypoint = config.entrypoint.as_ref().unwrap();
+            assert!(entrypoint.windows(2).any(|pair| pair == ["-s", "512"]));
+            assert!(
+                entrypoint
+                    .windows(2)
+                    .any(|pair| pair == ["-e", "trace=all"])
             );
             let host = config.host_config.unwrap();
             assert_eq!(
@@ -600,8 +727,8 @@ mod tests {
     #[test]
     fn caps_combined_output() {
         let mut captured = Captured::default();
-        captured.append(false, &vec![b'x'; OUTPUT_LIMIT - 1]);
-        captured.append(true, b"abc");
+        captured.append(OutputStream::Stdout, &vec![b'x'; OUTPUT_LIMIT - 1]);
+        captured.append(OutputStream::Stderr, b"abc");
         assert_eq!(captured.stderr, b"a");
         assert!(captured.truncated);
     }
